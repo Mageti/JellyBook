@@ -192,8 +192,7 @@ Future<int> reconcileEntries(Set<String> seenIds) async {
     return 0;
   }
   final allIds = await isar.entrys.where().idProperty().findAll();
-  final staleIds =
-      allIds.where((id) => !seenIds.contains(id)).toList();
+  final staleIds = allIds.where((id) => !seenIds.contains(id)).toList();
   // Delete in bounded batches: each chunk loads at most 500 entries.
   const batchSize = 500;
   for (var i = 0; i < staleIds.length; i += batchSize) {
@@ -209,6 +208,134 @@ Future<int> reconcileEntries(Set<String> seenIds) async {
     });
   }
   return staleIds.length;
+}
+
+// Maximum server-side search results per query: small enough to include
+// overviews (shown in the results list) without a heavy response.
+const int serverSearchLimit = 40;
+
+// Merges the bounded offline search results (books first, then comics) and
+// caps the total so the results list never materializes the whole catalog.
+List<Entry> mergeSearchResults(
+  List<Entry> books,
+  List<Entry> comics, {
+  int limit = 50,
+}) {
+  return [...books, ...comics].take(limit).toList();
+}
+
+// Searches the server catalog and upserts the results locally, returning them.
+//
+// Unlike the sync, overviews ARE requested: the page is small (see
+// [serverSearchLimit]) and the results list displays descriptions. A
+// non-empty server overview wins (it is fresher than anything stored); an
+// empty one never wipes the locally stored description (see lazy loading).
+// Local-only state (progress, downloads, ...) survives like in the sync.
+// Throws on failure so the caller can fall back to the offline search.
+Future<List<Entry>> searchServerEntries(
+  String query, {
+  int limit = serverSearchLimit,
+  CancelToken? cancelToken,
+}) async {
+  final prefs = await SharedPreferences.getInstance();
+  final token = prefs.getString('accessToken');
+  final url = prefs.getString('server');
+  final userId = prefs.getString('UserId');
+  final client = prefs.getString('client');
+  final device = prefs.getString('device');
+  final deviceId = prefs.getString('deviceId');
+  final version = prefs.getString('version');
+  var headers = {
+    'Accept': 'application/json',
+    'Connection': 'keep-alive',
+    'Accept-Language': 'en-US,en;q=0.5',
+    'Accept-Encoding': 'gzip, deflate',
+    'Authorization':
+        'MediaBrowser Client="$client", Device="$device", DeviceId="$deviceId", Version="$version", Token="$token"',
+  };
+  // Overview is included on purpose here: the search page is tiny and the
+  // results list shows descriptions.
+  BuiltList<ItemFields> fieldsList = BuiltList<ItemFields>([
+    ItemFields.sortName,
+    ItemFields.path,
+    ItemFields.tags,
+    ItemFields.parentId,
+    ItemFields.dateCreated,
+    ItemFields.overview,
+  ]);
+
+  final api = Tentacle(basePathOverride: url).getLibraryApi();
+  final isar = Isar.getInstance();
+  final response = await api.getItems(
+    userId: userId!,
+    headers: headers,
+    searchTerm: query,
+    limit: limit,
+    recursive: true,
+    fields: fieldsList,
+    includeItemTypes: BuiltList<BaseItemKind>([BaseItemKind.book]),
+    imageTypeLimit: 1,
+    enableTotalRecordCount: false,
+    cancelToken: cancelToken,
+  );
+  final BuiltList<BaseItemDto> items = response.data?.items ?? BuiltList();
+
+  final ids = items.map((item) => item.id ?? '').toList();
+  final existing = await isar!.entrys
+      .filter()
+      .anyOf(ids, (q, String id) => q.idEqualTo(id))
+      .findAll();
+  final existingById = {for (final known in existing) known.id: known};
+
+  final results = <Entry>[];
+  for (final element in items) {
+    final itemId = element.id;
+    if (itemId == null || itemId.isEmpty) {
+      continue;
+    }
+    final previous = existingById[itemId];
+    final isFolder = element.isFolder ?? false;
+    final serverOverview = element.overview ?? '';
+    Entry entry = Entry(
+      id: itemId,
+      title: element.name ?? '',
+      imagePath: entryImagePath(
+        serverUrl: url ?? '',
+        itemId: itemId,
+        imageTags: element.imageTags?.asMap(),
+      ),
+      releaseDate: releaseYear(element.productionYear),
+      path: element.path ?? '',
+      // The search request fetches overviews: a non-empty server value is
+      // fresher than the stored one, but an empty one must not wipe a
+      // description loaded lazily when the entry was opened.
+      description: serverOverview.isNotEmpty
+          ? serverOverview
+          : previous?.description ?? '',
+      url: url ?? '',
+      rating: element.communityRating ?? -1,
+      type: entryTypeForPath(element.path, isFolder: isFolder),
+      tags: element.tags != null ? element.tags!.toList() : [],
+      parentId: element.parentId ?? '',
+      isFavorited: element.userData?.isFavorite ?? false,
+      downloaded: false,
+    );
+
+    if (previous != null) {
+      entry.isarId = previous.isarId;
+      entry.downloaded = previous.downloaded;
+      entry.progress = previous.progress;
+      entry.folderPath = previous.folderPath;
+      entry.filePath = previous.filePath;
+      entry.epubCfi = previous.epubCfi;
+      entry.pageNum = previous.pageNum;
+    }
+    results.add(entry);
+  }
+  await isar.writeTxn(() async {
+    await isar.entrys.putAll(results);
+  });
+  return results;
 }
 
 Future<void> updateFolders() async {
