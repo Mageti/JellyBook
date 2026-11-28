@@ -43,18 +43,20 @@ class _OfflineBookReaderState extends State<OfflineBookReader> {
   void initState() {
     Connectivity()
         .onConnectivityChanged
-        .listen((List<ConnectivityResult> status) {
+        .listen((List<ConnectivityResult> status) async {
+      // Capture the navigator before the async gap below.
+      final navigator = Navigator.of(context);
       // if the user is online
       if (status.contains(ConnectivityResult.wifi) ||
           status.contains(ConnectivityResult.mobile) ||
           status.contains(ConnectivityResult.ethernet)) {
         final isar = Isar.getInstance();
-        final login = isar!.logins.where().findFirstSync();
+        final login = await isar!.logins.where().findFirst();
         if (login!.serverUrl.isNotEmpty && login.username.isNotEmpty) {
           final url = login.serverUrl;
           final username = login.username;
           final password = login.password;
-          Navigator.of(context).pushReplacement(
+          navigator.pushReplacement(
             MaterialPageRoute(
               builder: (context) => MyApp(
                 url: url,
@@ -65,7 +67,7 @@ class _OfflineBookReaderState extends State<OfflineBookReader> {
             ),
           );
         } else {
-          Navigator.of(context).pushReplacement(
+          navigator.pushReplacement(
             MaterialPageRoute(
               builder: (context) => LoginScreen(),
             ),

@@ -105,11 +105,11 @@ class _collectionScreenState extends State<collectionScreen> {
                         });
                       }
                     } else {
-                      var folder = isar!.folders
+                      var folder = await isar!.folders
                           .where()
                           .filter()
                           .idEqualTo(snapshot.data[index].id)
-                          .findFirstSync();
+                          .findFirst();
                       Navigator.push(
                         context,
                         MaterialPageRoute(

@@ -16,9 +16,9 @@ class CreateFolders {
     final prefs = await SharedPreferences.getInstance();
     List<String> categories = prefs.getStringList('categories') ?? [];
     List<Folder> newFolders = [];
-    entries.forEach((entry) {
+    for (final entry in entries) {
       List<Entry> bookEntries =
-          isar!.entrys.filter().parentIdEqualTo(entry.id).findAllSync();
+          await isar!.entrys.filter().parentIdEqualTo(entry.id).findAll();
       // get the ids of all bookEntries
       List<String> bookEntryIds = bookEntries.map((entry) => entry.id).toList();
       // write the ids to the folder
@@ -34,10 +34,10 @@ class CreateFolders {
         // add the folder to the list of folders
         newFolders.add(newFolder);
       }
-    });
+    }
     for (int i = 0; i < newFolders.length; i++) {
       var folder =
-          isar!.folders.filter().idEqualTo(newFolders[i].id).findFirstSync();
+          await isar!.folders.filter().idEqualTo(newFolders[i].id).findFirst();
       if (folder != null) {
         final folderIsarId = folder.isarId;
         newFolders[i].isarId = folderIsarId;
