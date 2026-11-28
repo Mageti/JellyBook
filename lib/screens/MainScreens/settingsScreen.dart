@@ -183,6 +183,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(
               height: 20,
             ),
+            FutureBuilder(
+              future: librarySelectionSettings(),
+              builder: (BuildContext context, AsyncSnapshot<Widget> snapshot) {
+                return snapshot.data ?? Container();
+              },
+            ),
+            const SizedBox(
+              height: 20,
+            ),
             // experimentalFeaturesSettings(),
             // button to show log file
             // logToFile(),
@@ -257,7 +266,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<Color> getComplementaryColor(ImageProvider ip) async {
-    PaletteGeneratorMaster pg = await PaletteGeneratorMaster.fromImageProvider(ip);
+    PaletteGeneratorMaster pg =
+        await PaletteGeneratorMaster.fromImageProvider(ip);
     Color color = pg.lightMutedColor?.color ?? Colors.white;
     double hue = HSVColor.fromColor(color).hue;
     double saturation = HSVColor.fromColor(color).saturation;
@@ -746,4 +756,69 @@ class _SettingsScreenState extends State<SettingsScreen> {
           setState(() {});
         },
       );
+
+  // Library selection: pick which book views are synced. Reads the view
+  // names and ids stored by the last sync, so no extra network call.
+  // Nothing is shown until the first sync ran. Applies on the next refresh:
+  // deselected views are skipped, then removed by the post-sync cleanup.
+  Future<Widget> librarySelectionSettings() async {
+    // Captured before the first await: using context after async gaps is
+    // both a lint and a use-after-dispose risk.
+    final splashColor = Theme.of(context).splashColor;
+    final title =
+        AppLocalizations.of(context)?.librariesToSync ?? 'Libraries to sync';
+    final prefs = await SharedPreferences.getInstance();
+    final names = prefs.getStringList('categories');
+    final ids = prefs.getStringList('comicsIds');
+    if (names == null ||
+        ids == null ||
+        names.length != ids.length ||
+        ids.isEmpty) {
+      return Container();
+    }
+    final selected = prefs.getStringList('syncLibraries') ?? ids;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(15),
+      child: Container(
+        color: splashColor,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ListTile(
+              leading: const Padding(
+                padding: EdgeInsets.all(5),
+                child: Icon(Icons.library_books),
+              ),
+              title: Text(
+                title,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            for (int i = 0; i < ids.length; i++)
+              CheckboxListTile(
+                title: Text(names[i]),
+                value: selected.contains(ids[i]),
+                onChanged: (bool? checked) async {
+                  final current = prefs.getStringList('syncLibraries') ?? ids;
+                  final next = current.where((id) => id != ids[i]).toList();
+                  if (checked == true) {
+                    next.add(ids[i]);
+                  }
+                  if (next.length == ids.length) {
+                    // Everything picked = default: follow the server, so a
+                    // view added later is synced without changing settings.
+                    await prefs.remove('syncLibraries');
+                  } else {
+                    await prefs.setStringList('syncLibraries', next);
+                  }
+                  // The change applies on the next refresh.
+                  await prefs.setBool('syncComplete', false);
+                  setState(() {});
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }

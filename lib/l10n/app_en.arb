@@ -215,5 +215,7 @@
   "no": "No",
   "@no": {},
   "giveFeedback": "Give Feedback",
-  "@giveFeedback": {}
+  "@giveFeedback": {},
+  "librariesToSync": "Libraries to sync",
+  "@librariesToSync": {}
 }

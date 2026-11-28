@@ -20,6 +20,15 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 const int incrementalClockSkewMinutes = 10;
 const int fullSyncIntervalDays = 7;
 
+// Library selection (settings screen): keep only the ids the user picked.
+// A null selection means "sync everything" (default, nothing stored yet);
+// unknown ids are ignored so a view removed on the server cannot break sync.
+// An empty selection syncs nothing and leaves the local data untouched.
+List<String> selectedLibraryIds(List<String> allIds, List<String>? selected) {
+  if (selected == null) return allIds;
+  return allIds.where((id) => selected.contains(id)).toList();
+}
+
 // have optional perameter to have the function return the list of folders
 Future<(List<Entry>, List<Folder>)> getServerCategories({
   force = false,
@@ -92,15 +101,23 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
     String comicsId = '';
     String etag = '';
     List<String> categories = [];
+    // Optional library selection (settings): only sync the picked views.
+    final keptIds = selectedLibraryIds(
+        // `data` is dynamic (untyped `response` above), so this map must
+        // declare its type explicitly: otherwise it builds a List<dynamic>
+        // at runtime, which crashes when passed as List<String>.
+        data.map<String>((e) => e.id as String).toList(),
+        prefs.getStringList('syncLibraries'));
+    final views = data.where((e) => keptIds.contains(e.id)).toList();
     // add all data['Items'] to categories
-    data.forEach((element) {
+    views.forEach((element) {
       categories.add(element.name);
     });
 
     List<Entry> comics = [];
     List<String> comicsIds = [];
     logger.d("selected: " + categories.toString());
-    data.forEach((element) {
+    views.forEach((element) {
       comicsId = element.id;
       comicsIds.add(comicsId);
       etag = element.etag;
@@ -237,8 +254,8 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
 
     // final isar = Isar.getInstance();
     List<String> categoriesList = [];
-    for (int i = 0; i < data.length; i++) {
-      categoriesList.add(data[i].name);
+    for (int i = 0; i < views.length; i++) {
+      categoriesList.add(views[i].name);
     }
     logger.i("categoriesList: $categoriesList");
     prefs.setStringList('categories', categoriesList);

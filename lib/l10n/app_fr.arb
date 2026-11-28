@@ -215,5 +215,7 @@
   "verticalSeamless": "Scrolling vertical sans coupure",
   "@verticalSeamless": {},
   "useSentry": "Utiliser Sentry",
-  "@useSentry": {}
+  "@useSentry": {},
+  "librariesToSync": "Bibliothèques à synchroniser",
+  "@librariesToSync": {}
 }
