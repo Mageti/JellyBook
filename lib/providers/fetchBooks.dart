@@ -1,20 +1,31 @@
 // the purpose of this file is to fetch books from the database to be displayed in the app
 
-import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tentacle/tentacle.dart';
 import 'package:built_collection/built_collection.dart';
-import 'package:sentry_flutter/sentry_flutter.dart';
 
 // database imports
 import 'package:jellybook/models/entry.dart';
 import 'package:jellybook/models/folder.dart';
-import 'package:jellybook/providers/entry_mapping.dart';
 import 'package:isar/isar.dart';
 import 'package:jellybook/variables.dart';
+import 'package:jellybook/providers/entry_mapping.dart';
 
-// get comics
-Future<void> getComics(String comicsId) async {
+// Number of items requested per page from the Jellyfin server.
+// Small enough to keep each response far below mobile timeout and memory
+// limits, large enough to sync big libraries in a reasonable time.
+const int syncPageSize = 200;
+
+// Sync one library view (e.g. "Livres") into the local Isar database.
+//
+// Pages through the whole view with startIndex/limit (Jellyfin returns at
+// most [syncPageSize] items per request) and upserts each page in its own
+// write transaction, so memory and transaction size stay bounded no matter
+// how large the library is. Only catalog fields are requested: the
+// description is loaded lazily when an entry is opened, and cover tags
+// stay enabled so existing artwork keeps working.
+// Throws on failure so the caller can isolate per-library errors.
+Future<int> getComics(String comicsId) async {
   logger.d('getting comics');
   final prefs = await SharedPreferences.getInstance();
   final token = prefs.getString('accessToken');
@@ -24,8 +35,6 @@ Future<void> getComics(String comicsId) async {
   final device = prefs.getString('device');
   final deviceId = prefs.getString('deviceId');
   final version = prefs.getString('version');
-  prefs.setString('comicsId', comicsId);
-  // '$url/Users/$userId/Items?StartIndex=0&Fields=PrimaryImageAspectRatio,SortName,Path,SongCount,ChildCount,MediaSourceCount,Tags,Overview,ParentId&ImageTypeLimit=1&ParentId=$comicsId&Recursive=true&SortBy=SortName&SortOrder=Ascending'),
   var headers = {
     'Accept': 'application/json',
     'Connection': 'keep-alive',
@@ -35,104 +44,116 @@ Future<void> getComics(String comicsId) async {
         'MediaBrowser Client="$client", Device="$device", DeviceId="$deviceId", Version="$version", Token="$token"',
   };
   // make a built list of the fields
-
+  // Catalog fields only: no overview (loaded lazily when an entry is
+  // opened) and no childCount/mediaSourceCount which the app never reads.
   BuiltList<ItemFields> fieldsList = BuiltList<ItemFields>([
     ItemFields.sortName,
     ItemFields.path,
-    ItemFields.childCount,
-    ItemFields.mediaSourceCount,
     ItemFields.tags,
-    ItemFields.overview,
     ItemFields.parentId,
+    ItemFields.dateCreated,
   ]);
 
   // turn into built list
   final api = Tentacle(basePathOverride: url).getLibraryApi();
-  Response<BaseItemDtoQueryResult>? response;
-  bool useSentry = prefs.getBool('useSentry') ?? false;
-  try {
-    response = await api.getItems(
+  final isar = Isar.getInstance();
+  logger.d("Now saving comics to database");
+
+  // sortBy must stay identical on every page: Jellyfin pagination is only
+  // stable when the ordering cannot change between requests.
+  final sortBy =
+      BuiltList<ItemSortBy>([ItemSortBy.isFolder, ItemSortBy.sortName]);
+  final sortOrder = BuiltList<SortOrder>([SortOrder.ascending]);
+
+  int startIndex = 0;
+  int synced = 0;
+  while (true) {
+    // No try/catch here on purpose: a failure throws so the caller can
+    // isolate it to this library instead of silently syncing zero items.
+    final response = await api.getItems(
       userId: userId!,
       headers: headers,
-      startIndex: 0,
+      startIndex: startIndex,
+      limit: syncPageSize,
+      enableTotalRecordCount: startIndex == 0,
       fields: fieldsList,
       imageTypeLimit: 1,
       parentId: comicsId,
       recursive: true,
-      sortBy: BuiltList<ItemSortBy>([ItemSortBy.isFolder, ItemSortBy.sortName]),
-      sortOrder: BuiltList<SortOrder>([SortOrder.ascending]),
+      sortBy: sortBy,
+      sortOrder: sortOrder,
     );
-  } catch (e, s) {
-    if (useSentry) await Sentry.captureException(e, stackTrace: s);
-    logger.e(e);
-  }
-  BuiltList<BaseItemDto> responseData = response?.data?.items ?? BuiltList();
+    final BuiltList<BaseItemDto> page = response.data?.items ?? BuiltList();
+    if (page.isEmpty) {
+      break;
+    }
 
-  logger.d("Now saving comics to database");
+    // Load only the entries of this page so local-only state (progress,
+    // downloads, descriptions) survives the sync.
+    final ids = page.map((item) => item.id ?? '').toList();
+    final existing = await isar!.entrys
+        .filter()
+        .anyOf(ids, (q, String id) => q.idEqualTo(id))
+        .findAll();
+    final existingById = {for (final known in existing) known.id: known};
 
-  final isar = Isar.getInstance();
-  // get entries from the database
-  try {
-    final entries = await isar!.entrys.where().idEqualTo(comicsId).findAll();
-    logger.d("entries: $entries");
-    logger.d("entries length: ${entries.length}");
-  } catch (e, s) {
-    if (useSentry) await Sentry.captureException(e, stackTrace: s);
-    logger.e(e.toString());
-  }
-
-  logger.d("got box");
-  final entries = await isar!.entrys.where().findAll();
-  logger.d("got entries");
-
-  // List<Map<String, dynamic>> comics = [];
-  responseData.forEach((element) {
-    // The extension is taken from the suffix (see entry_mapping.dart);
-    // the old code compared the full path and always fell back to book.
-    final isFolder = element.isFolder ?? false;
-    Entry entry = Entry(
-      id: element.id ?? '',
-      title: element.name ?? '',
-      imagePath: entryImagePath(
-        serverUrl: url ?? '',
-        itemId: element.id ?? '',
-        imageTags: element.imageTags?.asMap(),
-      ),
-      releaseDate: releaseYear(element.productionYear),
-      path: element.path ?? '',
-      description: element.overview ?? '',
-      url: url ?? '',
-      rating: element.communityRating ?? -1,
-      type: entryTypeForPath(element.path, isFolder: isFolder),
-      tags: element.tags != null ? element.tags!.toList() : [],
-      parentId: element.parentId ?? '',
-      isFavorited: element.userData?.isFavorite ?? false,
-      downloaded: false,
-    );
-
-    entries.indexWhere((element1) {
-      if (element1.id == entry.id) {
-        entry.isarId = element1.isarId;
-        entry.downloaded = element1.downloaded;
-        entry.progress = element1.progress;
-        entry.folderPath = element1.folderPath;
-        entry.filePath = element1.filePath;
-        entry.epubCfi = element1.epubCfi;
-        entry.pageNum = element1.pageNum;
-
-        return true;
-      } else {
-        return false;
+    final batch = <Entry>[];
+    for (final element in page) {
+      final itemId = element.id;
+      if (itemId == null || itemId.isEmpty) {
+        continue;
       }
+      final previous = existingById[itemId];
+      // The extension is taken from the suffix (see entry_mapping.dart);
+      // the old code compared the full path and always fell back to book.
+      final isFolder = element.isFolder ?? false;
+      Entry entry = Entry(
+        id: itemId,
+        title: element.name ?? '',
+        imagePath: entryImagePath(
+          serverUrl: url ?? '',
+          itemId: itemId,
+          imageTags: element.imageTags?.asMap(),
+        ),
+        releaseDate: releaseYear(element.productionYear),
+        path: element.path ?? '',
+        // The sync request does not fetch overviews: keep the locally
+        // stored description (filled lazily when the entry is opened).
+        description: previous?.description ?? '',
+        url: url ?? '',
+        rating: element.communityRating ?? -1,
+        type: entryTypeForPath(element.path, isFolder: isFolder),
+        tags: element.tags != null ? element.tags!.toList() : [],
+        parentId: element.parentId ?? '',
+        isFavorited: element.userData?.isFavorite ?? false,
+        downloaded: false,
+      );
+
+      if (previous != null) {
+        entry.isarId = previous.isarId;
+        entry.downloaded = previous.downloaded;
+        entry.progress = previous.progress;
+        entry.folderPath = previous.folderPath;
+        entry.filePath = previous.filePath;
+        entry.epubCfi = previous.epubCfi;
+        entry.pageNum = previous.pageNum;
+      }
+      batch.add(entry);
+    }
+    await isar.writeTxn(() async {
+      await isar.entrys.putAll(batch);
     });
-    entries.add(entry);
-  });
-  await isar.writeTxn(() async {
-    await isar.entrys.putAll(entries);
-  });
+    synced += batch.length;
+    startIndex += page.length;
+    logger.d("synced $synced items");
+    if (page.length < syncPageSize) {
+      break;
+    }
+  }
 
   // update folders
   await updateFolders();
+  return synced;
 }
 
 Future<void> updateFolders() async {
@@ -140,36 +161,33 @@ Future<void> updateFolders() async {
   List<Entry> entryFolders =
       await isar!.entrys.filter().typeEqualTo(EntryType.folder).findAll();
   List<Entry> entrys = await isar.entrys.where().findAll();
-  List<Folder> folders = [];
-  folders = await isar.folders.where().findAll();
+  List<Folder> folders = await isar.folders.where().findAll();
+  final foldersById = {for (final folder in folders) folder.id: folder};
   // check if any folders are missing
   for (Entry e in entryFolders) {
-    if (folders.indexWhere((element) => element.id == e.id) == -1) {
+    if (!foldersById.containsKey(e.id)) {
       // add folder
-      Folder folder = Folder(
+      final folder = Folder(
         id: e.id,
         name: e.title,
         image: e.imagePath,
       );
       folders.add(folder);
+      foldersById[folder.id] = folder;
     }
   }
-  // add entrys to folders
+  // Rebuild folder contents from scratch: one pass over all entries grouped
+  // by parentId, instead of one indexWhere scan per entry. Rebuilding (and
+  // not only appending) also drops entries that no longer exist.
+  final childrenByParent = <String, Set<String>>{};
   for (Entry e in entrys) {
-    folders.indexWhere((element) {
-      if (element.id == e.parentId) {
-        // make sure its not already in the list
-        List<String> updatedBookIds = List.from(element.bookIds);
-        if (updatedBookIds.indexWhere((element) => element == e.id) == -1) {
-          updatedBookIds.add(e.id);
-        }
-        element.bookIds = updatedBookIds;
-
-        return true;
-      } else {
-        return false;
-      }
-    });
+    if (e.parentId.isEmpty) {
+      continue;
+    }
+    (childrenByParent[e.parentId] ??= <String>{}).add(e.id);
+  }
+  for (final folder in folders) {
+    folder.bookIds = childrenByParent[folder.id]?.toList() ?? [];
   }
 
   await isar.writeTxn(() async {

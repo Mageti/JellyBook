@@ -39,7 +39,14 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
       .isFavoritedEqualTo(false)
       .sortByTitle()
       .findAll());
-  if (foldersTemp.length > 0 && booksTemp.length > 0 && !force) {
+  // A previous sync is only reusable when it completed for every library:
+  // otherwise a partially synced catalog would be served forever.
+  // `force` (manual refresh) always syncs again.
+  final bool syncComplete = prefs.getBool('syncComplete') ?? false;
+  if (foldersTemp.length > 0 &&
+      booksTemp.length > 0 &&
+      syncComplete &&
+      !force) {
     return (booksTemp, foldersTemp);
   }
 
@@ -90,11 +97,21 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
       etag = element.etag;
       // comicsArray.add(getComics(comicsId, etag));
     });
+    // A failing library must never block the others: sync each view in
+    // isolation and report the failures instead of throwing.
+    final failures = <String>[];
     for (int i = 0; i < comicsIds.length; i++) {
-      // turn List<Entry> into Iterable<Entry>
-      await getComics(comicsIds[i]);
-      // comics.addAll(comicsTemp);
+      try {
+        final synced = await getComics(comicsIds[i]);
+        logger.d("synced $synced items from ${categories[i]}");
+      } catch (e, s) {
+        failures.add(categories[i]);
+        logger.e("failed to sync ${categories[i]}: $e");
+        bool useSentry = prefs.getBool('useSentry') ?? false;
+        if (useSentry) await Sentry.captureException(e, stackTrace: s);
+      }
     }
+    await prefs.setBool('syncComplete', failures.isEmpty);
     comics = await typeNotBook.sortByTitle().findAll();
     comics.sort((a, b) => a.title.compareTo(b.title));
 

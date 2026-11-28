@@ -78,6 +78,10 @@ class _MainMenuState extends State<MainMenu> {
   bool force = false;
   SharedPreferences? prefs;
 
+  // Created once, not on every build: building a new future in build()
+  // would restart a full library sync on each setState.
+  late Future<(List<Entry>, List<Folder>)> _categoriesFuture;
+
   Future<List<Entry>> _fetchPage(int pageKey) async {
     logger.i('pageKey: $pageKey');
     try {
@@ -101,6 +105,7 @@ class _MainMenuState extends State<MainMenu> {
   @override
   void initState() {
     super.initState();
+    _categoriesFuture = getServerCategories();
     getSharedPrefs().then((value) => setUseSentry());
   }
 
@@ -165,6 +170,7 @@ class _MainMenuState extends State<MainMenu> {
             setState(
               () {
                 force = true;
+                _categoriesFuture = getServerCategories(force: true);
               },
             );
           },
@@ -216,7 +222,7 @@ class _MainMenuState extends State<MainMenu> {
         ],
       ),
       body: FutureBuilder<(List<Entry>, List<Folder>)>(
-        future: getServerCategories(force: force),
+        future: _categoriesFuture,
         builder: (context, AsyncSnapshot snapshot) {
           if (snapshot.connectionState == ConnectionState.done) {
             if (snapshot.hasData && snapshot.data != null) {
