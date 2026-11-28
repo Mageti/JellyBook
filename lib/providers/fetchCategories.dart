@@ -219,20 +219,39 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
 
 Future<(int, List<Entry>)> fetchEntries(int offset, int limit) async {
   final isar = Isar.getInstance();
-  // group the favorites and list them first
+  // Favorites first, then everything else, but only the requested page is
+  // ever loaded: two bounded queries instead of two full-table scans.
+  // (offset, limit) apply to the favorites-then-rest concatenation, so a
+  // page straddling the boundary is served with one query per section.
   QueryBuilder<Entry, Entry, QAfterFilterCondition> typeNotBook =
       isar!.entrys.filter().not().typeEqualTo(EntryType.folder);
-  List<Entry> entries =
-      await typeNotBook.and().isFavoritedEqualTo(true).sortByTitle().findAll();
-  entries.addAll(await typeNotBook
-      .and()
-      .isFavoritedEqualTo(false)
-      .sortByTitle()
-      .findAll());
-  entries = entries.skip(offset).take(limit).toList();
-  int length = entries.length;
+  final int favoritesCount =
+      await typeNotBook.and().isFavoritedEqualTo(true).count();
+  final int othersCount =
+      await typeNotBook.and().isFavoritedEqualTo(false).count();
+  final List<Entry> entries = [];
+  if (offset < favoritesCount) {
+    entries.addAll(await typeNotBook
+        .and()
+        .isFavoritedEqualTo(true)
+        .sortByTitle()
+        .offset(offset)
+        .limit(limit)
+        .findAll());
+  }
+  if (entries.length < limit) {
+    final int othersOffset =
+        offset <= favoritesCount ? 0 : offset - favoritesCount;
+    entries.addAll(await typeNotBook
+        .and()
+        .isFavoritedEqualTo(false)
+        .sortByTitle()
+        .offset(othersOffset)
+        .limit(limit - entries.length)
+        .findAll());
+  }
   logger.f("entries: " + entries.length.toString());
-  return (length, entries);
+  return (favoritesCount + othersCount, entries);
 }
 
 // check to see if a folder isn't a subfolder of another folder
