@@ -30,11 +30,15 @@ const int syncPageSize = 200;
 // aborts the sync, keeping the persisted offset for a later resume.
 // [seenIds] collects every synced server id when provided, so the caller
 // can delete local entries that no longer exist on the server.
+// [minDateLastSaved] restricts the sync to items saved on the server after
+// this date (incremental sync): pagination, upsert and progress work the
+// same, only the server-side selection is narrower.
 Future<int> getComics(
   String comicsId, {
   void Function(int done, int? total)? onProgress,
   CancelToken? cancelToken,
   Set<String>? seenIds,
+  DateTime? minDateLastSaved,
 }) async {
   logger.d('getting comics');
   final prefs = await SharedPreferences.getInstance();
@@ -97,6 +101,7 @@ Future<int> getComics(
       sortBy: sortBy,
       sortOrder: sortOrder,
       cancelToken: cancelToken,
+      minDateLastSaved: minDateLastSaved,
     );
     final BuiltList<BaseItemDto> page = response.data?.items ?? BuiltList();
     if (page.isEmpty) {
@@ -175,8 +180,11 @@ Future<int> getComics(
   // The library is fully synced: drop the resume offset.
   await prefs.remove('syncOffset_$comicsId');
 
-  // update folders
-  await updateFolders();
+  // Rebuild folders only when something changed: the rebuild scans the
+  // whole table, which would defeat an (empty) incremental sync.
+  if (synced > 0) {
+    await updateFolders();
+  }
   return synced;
 }
 

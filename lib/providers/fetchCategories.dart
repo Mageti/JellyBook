@@ -12,6 +12,14 @@ import 'package:package_info_plus/package_info_plus.dart' as p_info;
 import 'package:jellybook/variables.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
+// Incremental sync tuning: refreshes only ask the server for items saved
+// after the last successful sync, minus a clock-skew margin (server and
+// phone clocks may disagree by a few minutes). A full scan still runs when
+// there is no watermark yet or the last full scan is older than this, so
+// missed changes and server-side deletions are eventually picked up.
+const int incrementalClockSkewMinutes = 10;
+const int fullSyncIntervalDays = 7;
+
 // have optional perameter to have the function return the list of folders
 Future<(List<Entry>, List<Folder>)> getServerCategories({
   force = false,
@@ -113,6 +121,10 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
     // Every id synced from the server: used after a fully successful sync
     // to delete local entries that no longer exist on the server.
     final seenIds = <String>{};
+    // Incremental syncs only cover changed items, so deletions are only
+    // reconciled when every library ran a full scan in this run.
+    bool allFullSync = true;
+    final now = DateTime.now();
     try {
       for (int i = 0; i < comicsIds.length; i++) {
         if (syncToken.isCancelled) {
@@ -120,11 +132,33 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
           break;
         }
         syncProgress.value = SyncProgress(library: categories[i], done: 0);
+        // Incremental sync when possible: only fetch items saved since the
+        // last successful sync of this library. A full scan runs on manual
+        // refresh, without watermark, or when the last full scan is too old.
+        final libraryId = comicsIds[i];
+        DateTime? minSaved;
+        bool fullSync = true;
+        if (!force) {
+          final lastFull = prefs.getInt('lastFullSyncAt_$libraryId');
+          final lastSync = prefs.getInt('lastSyncAt_$libraryId');
+          if (lastFull != null &&
+              lastSync != null &&
+              now.millisecondsSinceEpoch - lastFull <
+                  fullSyncIntervalDays * 24 * 60 * 60 * 1000) {
+            minSaved = DateTime.fromMillisecondsSinceEpoch(lastSync)
+                .subtract(Duration(minutes: incrementalClockSkewMinutes));
+            fullSync = false;
+          }
+        }
+        if (!fullSync) {
+          allFullSync = false;
+        }
         try {
           final synced = await getComics(
-            comicsIds[i],
+            libraryId,
             cancelToken: syncToken,
             seenIds: seenIds,
+            minDateLastSaved: minSaved,
             onProgress: (done, total) {
               syncProgress.value = SyncProgress(
                 library: categories[i],
@@ -133,6 +167,12 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
               );
             },
           );
+          await prefs.setInt(
+              'lastSyncAt_$libraryId', now.millisecondsSinceEpoch);
+          if (fullSync) {
+            await prefs.setInt(
+                'lastFullSyncAt_$libraryId', now.millisecondsSinceEpoch);
+          }
           logger.d("synced $synced items from ${categories[i]}");
         } catch (e, s) {
           if (syncToken.isCancelled) {
@@ -149,10 +189,11 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
       endSync();
     }
     // Delete entries removed from the server, but only after a fully
-    // successful sync: with a partial view any local entry could wrongly
-    // look removed. Best effort: a failure here only logs, the sync
-    // itself already succeeded and the next sync retries the cleanup.
-    if (failures.isEmpty && !cancelled && seenIds.isNotEmpty) {
+    // successful FULL sync: with a partial view any local entry could
+    // wrongly look removed, and an incremental sync only sees changed items.
+    // Best effort: a failure here only logs, the sync itself already
+    // succeeded and the next sync retries the cleanup.
+    if (failures.isEmpty && !cancelled && allFullSync && seenIds.isNotEmpty) {
       try {
         final deleted = await reconcileEntries(seenIds);
         logger.d("reconciled $deleted removed entries");
