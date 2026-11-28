@@ -110,6 +110,9 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
     final syncToken = startSync();
     final failures = <String>[];
     bool cancelled = false;
+    // Every id synced from the server: used after a fully successful sync
+    // to delete local entries that no longer exist on the server.
+    final seenIds = <String>{};
     try {
       for (int i = 0; i < comicsIds.length; i++) {
         if (syncToken.isCancelled) {
@@ -121,6 +124,7 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
           final synced = await getComics(
             comicsIds[i],
             cancelToken: syncToken,
+            seenIds: seenIds,
             onProgress: (done, total) {
               syncProgress.value = SyncProgress(
                 library: categories[i],
@@ -143,6 +147,20 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
       }
     } finally {
       endSync();
+    }
+    // Delete entries removed from the server, but only after a fully
+    // successful sync: with a partial view any local entry could wrongly
+    // look removed. Best effort: a failure here only logs, the sync
+    // itself already succeeded and the next sync retries the cleanup.
+    if (failures.isEmpty && !cancelled && seenIds.isNotEmpty) {
+      try {
+        final deleted = await reconcileEntries(seenIds);
+        logger.d("reconciled $deleted removed entries");
+      } catch (e, s) {
+        logger.e("failed to reconcile removed entries: $e");
+        bool useSentry = prefs.getBool('useSentry') ?? false;
+        if (useSentry) await Sentry.captureException(e, stackTrace: s);
+      }
     }
     await prefs.setBool('syncComplete', failures.isEmpty && !cancelled);
     syncProgress.value = SyncProgress(
@@ -240,52 +258,6 @@ Future<List<Map<String, dynamic>>> compareFolders(
   }
   logger.d("newFolders: " + newFolders.length.toString());
   return newFolders;
-}
-
-// function to remove entries from the database that are not in the server
-Future<void> removeEntriesFromDatabase(
-    List<Future<List<Map<String, dynamic>>>> comicsArray) async {
-  // now see if the database has any entries that are not in the server
-  // if it does, remove those from the database
-
-  // get all the entries from the database
-
-  final isar = Isar.getInstance();
-  final entries = await isar!.entrys.where().findAll();
-  final folders = await isar.folders.where().findAll();
-  List<String> entryIds = entries.map((entry) => entry.id).toList();
-  List<String> folderIds = folders.map((folder) => folder.id).toList();
-  List<String> serverIds = [];
-  List<int> entriesToRemove = [];
-  List<int> foldersToRemove = [];
-
-  // get all the ids from the server
-  for (int i = 0; i < comicsArray.length; i++) {
-    List<Map<String, dynamic>> comics = await comicsArray[i];
-    for (int j = 0; j < comics.length; j++) {
-      serverIds.add(comics[j]['id']);
-    }
-  }
-
-  // check if the database has any ids that are not in the server
-  for (int i = 0; i < entryIds.length; i++) {
-    if (!serverIds.contains(entryIds[i])) {
-      entriesToRemove.add(i);
-    }
-  }
-
-  // check if the database has any ids that are not in the server
-  for (int i = 0; i < folderIds.length; i++) {
-    if (!serverIds.contains(folderIds[i])) {
-      foldersToRemove.add(i);
-    }
-  }
-
-  // remove the entries from the database
-  await isar.writeTxn(() async {
-    await isar.entrys.deleteAll(entriesToRemove);
-    await isar.folders.deleteAll(foldersToRemove);
-  });
 }
 
 Future<(List<Entry>, List<Folder>)> getServerCategoriesOffline() async {

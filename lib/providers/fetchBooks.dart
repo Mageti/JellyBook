@@ -28,10 +28,13 @@ const int syncPageSize = 200;
 // Throws on failure so the caller can isolate per-library errors.
 // [onProgress] reports the persisted position after each page; [cancelToken]
 // aborts the sync, keeping the persisted offset for a later resume.
+// [seenIds] collects every synced server id when provided, so the caller
+// can delete local entries that no longer exist on the server.
 Future<int> getComics(
   String comicsId, {
   void Function(int done, int? total)? onProgress,
   CancelToken? cancelToken,
+  Set<String>? seenIds,
 }) async {
   logger.d('getting comics');
   final prefs = await SharedPreferences.getInstance();
@@ -115,6 +118,7 @@ Future<int> getComics(
       if (itemId == null || itemId.isEmpty) {
         continue;
       }
+      seenIds?.add(itemId);
       final previous = existingById[itemId];
       // The extension is taken from the suffix (see entry_mapping.dart);
       // the old code compared the full path and always fell back to book.
@@ -174,6 +178,37 @@ Future<int> getComics(
   // update folders
   await updateFolders();
   return synced;
+}
+
+// Deletes local entries whose server id is missing from [seenIds].
+//
+// Only call after every library synced without error or cancellation: with
+// a partial view of the server, any local entry could look "removed". Only
+// the lightweight id list is loaded to find the stale entries; deletions
+// run in bounded batches so memory stays flat on large libraries.
+Future<int> reconcileEntries(Set<String> seenIds) async {
+  final isar = Isar.getInstance();
+  if (isar == null) {
+    return 0;
+  }
+  final allIds = await isar.entrys.where().idProperty().findAll();
+  final staleIds =
+      allIds.where((id) => !seenIds.contains(id)).toList();
+  // Delete in bounded batches: each chunk loads at most 500 entries.
+  const batchSize = 500;
+  for (var i = 0; i < staleIds.length; i += batchSize) {
+    final end =
+        i + batchSize < staleIds.length ? i + batchSize : staleIds.length;
+    final chunk = staleIds.sublist(i, end);
+    final doomed = await isar.entrys
+        .filter()
+        .anyOf(chunk, (q, String id) => q.idEqualTo(id))
+        .findAll();
+    await isar.writeTxn(() async {
+      await isar.entrys.deleteAll(doomed.map((e) => e.isarId).toList());
+    });
+  }
+  return staleIds.length;
 }
 
 Future<void> updateFolders() async {
