@@ -5,6 +5,7 @@ import 'package:jellybook/providers/fetchCategories.dart';
 import 'package:jellybook/screens/collectionScreen.dart';
 import 'package:jellybook/screens/infoScreen.dart';
 import 'package:jellybook/screens/loginScreen.dart';
+import 'package:jellybook/screens/MainScreens/libraryScreen.dart';
 import 'package:jellybook/screens/MainScreens/searchScreen.dart';
 import 'package:jellybook/models/login.dart';
 import 'package:jellybook/screens/offlineBookReader.dart';
@@ -17,8 +18,6 @@ import 'package:fancy_shimmer_image/fancy_shimmer_image.dart';
 import 'package:jellybook/l10n/app_localizations.dart';
 import 'package:jellybook/variables.dart';
 import 'package:jellybook/widgets/roundedImageWithShadow.dart';
-import 'package:infinite_scroll_pagination/infinite_scroll_pagination.dart';
-import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class MainMenu extends StatefulWidget {
@@ -42,18 +41,6 @@ class _MainMenuState extends State<MainMenu> {
                 - a search section
                 - a settings section
         */
-  static const _pageSize = 20;
-  late final PagingController<int, Entry> _pagingController =
-      PagingController<int, Entry>(
-    getNextPageKey: (state) {
-      if (state.pages == null) return 0;
-      final lastPage = state.pages!.last;
-      if (lastPage.length < _pageSize) return null;
-      return state.keys!.last + lastPage.length;
-    },
-    fetchPage: _fetchPage,
-  );
-
   Future<void> logout() async {
     final isar = Isar.getInstance();
     List<Login> logins = await isar!.logins.where().findAll();
@@ -82,15 +69,22 @@ class _MainMenuState extends State<MainMenu> {
 
   // Created once, not on every build: building a new future in build()
   // would restart a full library sync on each setState.
-  late Future<(List<Entry>, List<Folder>)> _categoriesFuture;
+  late Future<(List<Folder>, List<Entry>, List<Entry>)> _homeFuture;
+
+  // Runs the library sync, then reads only the small bounded sections
+  // displayed on the home screen.
+  Future<(List<Folder>, List<Entry>, List<Entry>)> _loadHome(
+      {required bool force}) async {
+    await getServerCategories(force: force);
+    return fetchHomeSections();
+  }
 
   // Manual refresh, also used as the retry action after a partial sync.
   void _refresh() {
-    _pagingController.refresh();
     setState(
       () {
         force = true;
-        _categoriesFuture = getServerCategories(force: true);
+        _homeFuture = _loadHome(force: true);
       },
     );
   }
@@ -144,22 +138,6 @@ class _MainMenuState extends State<MainMenu> {
     }
   }
 
-  Future<List<Entry>> _fetchPage(int pageKey) async {
-    logger.i('pageKey: $pageKey');
-    try {
-      final result = await fetchEntries(pageKey, _pageSize);
-      logger.i("result.\$1: ${result.$1}");
-      return result.$2;
-    } catch (error, stackTrace) {
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      bool useSentry = prefs.getBool('useSentry') ?? false;
-      if (useSentry) {
-        await Sentry.captureException(error, stackTrace: stackTrace);
-      }
-      rethrow;
-    }
-  }
-
   Future<void> getSharedPrefs() async {
     prefs = await SharedPreferences.getInstance();
   }
@@ -167,7 +145,7 @@ class _MainMenuState extends State<MainMenu> {
   @override
   void initState() {
     super.initState();
-    _categoriesFuture = getServerCategories();
+    _homeFuture = _loadHome(force: false);
     syncProgress.addListener(_onSyncProgressChanged);
     getSharedPrefs().then((value) => setUseSentry());
   }
@@ -175,7 +153,6 @@ class _MainMenuState extends State<MainMenu> {
   @override
   void dispose() {
     syncProgress.removeListener(_onSyncProgressChanged);
-    _pagingController.dispose();
     super.dispose();
   }
 
@@ -277,11 +254,14 @@ class _MainMenuState extends State<MainMenu> {
           ),
         ],
       ),
-      body: FutureBuilder<(List<Entry>, List<Folder>)>(
-        future: _categoriesFuture,
+      body: FutureBuilder<(List<Folder>, List<Entry>, List<Entry>)>(
+        future: _homeFuture,
         builder: (context, AsyncSnapshot snapshot) {
           if (snapshot.connectionState == ConnectionState.done) {
             if (snapshot.hasData && snapshot.data != null) {
+              final List<Folder> folders = snapshot.data.$1;
+              final List<Entry> favorites = snapshot.data.$2;
+              final List<Entry> inProgress = snapshot.data.$3;
               // Wrap Column in SliverToBoxAdapter for compatibility
               return CustomScrollView(
                 slivers: <Widget>[
@@ -307,7 +287,7 @@ class _MainMenuState extends State<MainMenu> {
                           height: MediaQuery.of(context).size.height / 6 * 1.2,
                           child: ListView.builder(
                             scrollDirection: Axis.horizontal,
-                            itemCount: snapshot.data.$2?.length,
+                            itemCount: folders.length,
                             itemExtent: MediaQuery.of(context).size.width / 3,
                             itemBuilder: (context, index) {
                               return SizedBox(
@@ -323,16 +303,16 @@ class _MainMenuState extends State<MainMenu> {
                                         MaterialPageRoute(
                                           builder: (context) =>
                                               collectionScreen(
-                                            folderId: snapshot.data.$2
+                                            folderId: folders
                                                 .elementAt(index)
                                                 .id,
-                                            name: snapshot.data.$2
+                                            name: folders
                                                 .elementAt(index)
                                                 .name,
-                                            image: snapshot.data.$2
+                                            image: folders
                                                 .elementAt(index)
                                                 .image,
-                                            bookIds: snapshot.data.$2
+                                            bookIds: folders
                                                 .elementAt(index)
                                                 .bookIds,
                                           ),
@@ -361,7 +341,7 @@ class _MainMenuState extends State<MainMenu> {
                                                       .width /
                                                   1000),
                                           child: AutoSizeText(
-                                            snapshot.data.$2
+                                            folders
                                                 .elementAt(index)
                                                 .name,
                                             textAlign: TextAlign.center,
@@ -384,10 +364,9 @@ class _MainMenuState extends State<MainMenu> {
                                         Flexible(
                                           child: SizedBox(
                                             child: RoundedImageWithShadow(
-                                              imageUrl: snapshot.data.$2
-                                                      .elementAt(index)
-                                                      .image ??
-                                                  'Asset',
+                                              imageUrl: folders
+                                                  .elementAt(index)
+                                                  .image,
                                             ),
                                           ),
                                         ),
@@ -412,66 +391,132 @@ class _MainMenuState extends State<MainMenu> {
                         const SizedBox(
                           height: 10,
                         ),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Padding(
-                            padding: const EdgeInsets.only(left: 10),
-                            child: Text(
-                              AppLocalizations.of(context)?.library ??
-                                  "Library",
-                              style: const TextStyle(
-                                fontSize: 30,
-                                fontWeight: FontWeight.bold,
+                        if (favorites.isNotEmpty)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 10),
+                              child: Text(
+                                AppLocalizations.of(context)?.favorites ??
+                                    "Favorites",
+                                style: const TextStyle(
+                                  fontSize: 30,
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
+                            ),
+                          ),
+                        if (favorites.isNotEmpty)
+                          const SizedBox(
+                            height: 10,
+                          ),
+                        if (favorites.isNotEmpty)
+                          SizedBox(
+                            width: double.infinity,
+                            height:
+                                MediaQuery.of(context).size.height / 6 * 1.8,
+                            child: ListView.builder(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: favorites.length,
+                              itemExtent:
+                                  MediaQuery.of(context).size.width / 3,
+                              itemBuilder: (context, index) =>
+                                  GridEntryWidget(favorites[index]),
+                            ),
+                          ),
+                        if (favorites.isNotEmpty)
+                          const SizedBox(
+                            height: 10,
+                          ),
+                        if (favorites.isNotEmpty)
+                          const Divider(
+                            height: 5,
+                            thickness: 5,
+                          ),
+                        if (favorites.isNotEmpty)
+                          const SizedBox(
+                            height: 10,
+                          ),
+                        if (inProgress.isNotEmpty)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 10),
+                              child: Text(
+                                AppLocalizations.of(context)
+                                        ?.continueReading ??
+                                    "Continue Reading",
+                                style: const TextStyle(
+                                  fontSize: 30,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (inProgress.isNotEmpty)
+                          const SizedBox(
+                            height: 10,
+                          ),
+                        if (inProgress.isNotEmpty)
+                          SizedBox(
+                            width: double.infinity,
+                            height:
+                                MediaQuery.of(context).size.height / 6 * 1.8,
+                            child: ListView.builder(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: inProgress.length,
+                              itemExtent:
+                                  MediaQuery.of(context).size.width / 3,
+                              itemBuilder: (context, index) =>
+                                  GridEntryWidget(inProgress[index]),
+                            ),
+                          ),
+                        if (inProgress.isNotEmpty)
+                          const SizedBox(
+                            height: 10,
+                          ),
+                        Padding(
+                          padding: const EdgeInsets.all(10),
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              icon: const Icon(Icons.library_books),
+                              label: Text(
+                                AppLocalizations.of(context)?.seeAll ??
+                                    "See all",
+                              ),
+                              onPressed: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) =>
+                                        const LibraryScreen(),
+                                  ),
+                                );
+                              },
                             ),
                           ),
                         ),
                         const SizedBox(
-                          height: 10,
+                          height: 80,
                         ),
                       ],
                     ),
                   ),
-                  PagingListener<int, Entry>(
-                    controller: _pagingController,
-                    builder: (context, state, fetchNextPage) =>
-                        PagedSliverGrid<int, Entry>(
-                      state: state,
-                      fetchNextPage: fetchNextPage,
-                      addRepaintBoundaries: true,
-                      addSemanticIndexes: true,
-                      addAutomaticKeepAlives: true,
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 2,
-                        childAspectRatio: 1,
-                      ),
-                      builderDelegate: PagedChildBuilderDelegate<Entry>(
-                        itemBuilder: (context, entry, index) => SizedBox(
-                          child: GridEntryWidget(entry),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SliverToBoxAdapter(child: SizedBox(height: 80)),
                 ],
               );
             } else if (snapshot.hasError) {
               // Handle error state
-              return SliverToBoxAdapter(
-                child: Center(
-                  child: Text(
-                    "Error: ${snapshot.error}",
-                    style: const TextStyle(color: Colors.red),
-                  ),
+              return Center(
+                child: Text(
+                  "Error: ${snapshot.error}",
+                  style: const TextStyle(color: Colors.red),
                 ),
               );
             } else {
               // Handle null data state
-              return const SliverToBoxAdapter(
-                child: Center(
-                  child: Text("No data found"),
-                ),
+              return const Center(
+                child: Text("No data found"),
               );
             }
           } else {

@@ -254,6 +254,36 @@ Future<(int, List<Entry>)> fetchEntries(int offset, int limit) async {
   return (favoritesCount + othersCount, entries);
 }
 
+// Maximum entries loaded for one home-screen section.
+const int homeSectionLimit = 20;
+
+// Bounded home-screen content: folders plus small favorites and in-progress
+// selections. Never materialize the whole catalog on the home screen; the
+// full library lives on the dedicated library screen.
+Future<(List<Folder>, List<Entry>, List<Entry>)> fetchHomeSections() async {
+  final isar = Isar.getInstance();
+  final folders = await isar!.folders.where().findAll();
+  final favorites = await isar.entrys
+      .filter()
+      .not()
+      .typeEqualTo(EntryType.folder)
+      .and()
+      .isFavoritedEqualTo(true)
+      .sortByTitle()
+      .limit(homeSectionLimit)
+      .findAll();
+  // Same "started but not finished" definition as ContinueReadingScreen.
+  final inProgress = await isar.entrys
+      .filter()
+      .group((q) => q.downloadedEqualTo(true).and().pageNumGreaterThan(0))
+      .or()
+      .group((q) => q.epubCfiIsNotEmpty().and().downloadedEqualTo(true))
+      .sortByTitle()
+      .limit(homeSectionLimit)
+      .findAll();
+  return (folders, favorites, inProgress);
+}
+
 // check to see if a folder isn't a subfolder of another folder
 Future<List<Map<String, dynamic>>> compareFolders(
   List<Map<String, dynamic>> folders,
