@@ -9,6 +9,7 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 // database imports
 import 'package:jellybook/models/entry.dart';
 import 'package:jellybook/models/folder.dart';
+import 'package:jellybook/providers/entry_mapping.dart';
 import 'package:isar/isar.dart';
 import 'package:jellybook/variables.dart';
 
@@ -86,49 +87,28 @@ Future<void> getComics(String comicsId) async {
 
   // List<Map<String, dynamic>> comics = [];
   responseData.forEach((element) {
+    // The extension is taken from the suffix (see entry_mapping.dart);
+    // the old code compared the full path and always fell back to book.
+    final isFolder = element.isFolder ?? false;
     Entry entry = Entry(
       id: element.id ?? '',
       title: element.name ?? '',
-      imagePath: element.imageTags!['Primary'] != null
-          ? '$url/Items/${element.id}/Images/Primary?&quality=90&Tag=${element.imageTags!['Primary']}'
-          : 'Asset',
-      releaseDate: element.productionYear.toString(),
+      imagePath: entryImagePath(
+        serverUrl: url ?? '',
+        itemId: element.id ?? '',
+        imageTags: element.imageTags?.asMap(),
+      ),
+      releaseDate: releaseYear(element.productionYear),
       path: element.path ?? '',
       description: element.overview ?? '',
       url: url ?? '',
       rating: element.communityRating ?? -1,
-      type: element.isFolder != null && element.isFolder != false
-          ? EntryType.folder
-          : EntryType.book,
+      type: entryTypeForPath(element.path, isFolder: isFolder),
       tags: element.tags != null ? element.tags!.toList() : [],
       parentId: element.parentId ?? '',
       isFavorited: element.userData?.isFavorite ?? false,
       downloaded: false,
     );
-    List<String> bookFileTypes = ['pdf', 'epub', 'mobi', 'azw3', 'kpf'];
-    List<String> comicFileTypes = ['cbz', 'cbr', 'zip', 'rar'];
-    List<String> audioFileTypes = [
-      'flac',
-      'mpga',
-      'mp3',
-      'm3u',
-      'm3u8',
-      'm4a',
-      'm4b',
-      'wav',
-    ];
-
-    String entryPath = element.path.toString().toLowerCase();
-    // check if its a book, comic, or audiobook
-    if (element.type.toString().toLowerCase() == 'folder') {
-      entry.type = EntryType.folder;
-    } else if (bookFileTypes.contains(entryPath)) {
-      entry.type = EntryType.book;
-    } else if (comicFileTypes.contains(entryPath)) {
-      entry.type = EntryType.comic;
-    } else if (audioFileTypes.contains(entryPath)) {
-      entry.type = EntryType.audiobook;
-    }
 
     entries.indexWhere((element1) {
       if (element1.id == entry.id) {
