@@ -49,6 +49,7 @@ class _InfoScreenState extends State<InfoScreen> {
   });
   double imageWidth = 0;
   bool updatedImageWidth = false;
+  bool _loadingDescription = false;
 
 // check if it is liked or not by checking the database
   Future<bool> checkLiked(String id) async {
@@ -288,7 +289,65 @@ class _InfoScreenState extends State<InfoScreen> {
     checkLiked(entry.id).then((value) {
       entry.isFavorited = value;
     });
+    _maybeLoadDescription();
     logger.i("isarId: ${entry.isarId}");
+  }
+
+  // Fetches the full item (including Overview) on demand so the catalog
+  // sync can stay light. Runs only when the stored description is empty
+  // and we are online; the result is persisted to avoid refetching.
+  Future<void> _maybeLoadDescription() async {
+    if (offline || entry.description.isNotEmpty || entry.id.isEmpty) {
+      return;
+    }
+    setState(() {
+      _loadingDescription = true;
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final server = prefs.getString('server') ?? '';
+      final userId = prefs.getString('UserId');
+      final token = prefs.getString('accessToken') ?? '';
+      if (server.isEmpty || userId == null || userId.isEmpty) {
+        return;
+      }
+      p_info.PackageInfo packageInfo = await p_info.PackageInfo.fromPlatform();
+      const client = 'JellyBook';
+      const device = 'Unknown Device';
+      const deviceId = 'Unknown Device id';
+      final headers = {
+        'Accept': 'application/json',
+        'Accept-Language': 'en-US,en;q=0.5',
+        'Accept-Encoding': 'gzip, deflate',
+        'Content-Type': 'application/json',
+        'Authorization':
+            'MediaBrowser Client="$client", Device="$device", DeviceId="$deviceId", Version="${packageInfo.version}", Token="$token"',
+        'Connection': 'keep-alive',
+      };
+      final api = Tentacle(basePathOverride: server).getLibraryApi();
+      final response = await api.getItem(
+        itemId: entry.id,
+        userId: userId,
+        headers: headers,
+      );
+      final overview = response.data?.overview ?? '';
+      if (overview.isEmpty) {
+        return;
+      }
+      entry.description = overview;
+      final isar = Isar.getInstance();
+      await isar?.writeTxn(() async {
+        await isar.entrys.put(entry);
+      });
+    } catch (e) {
+      logger.e('Failed to load lazy description for ${entry.id}: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loadingDescription = false;
+        });
+      }
+    }
   }
 
   @override
@@ -682,36 +741,42 @@ class _InfoScreenState extends State<InfoScreen> {
             const SizedBox(
               height: 10,
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
-              child: MarkdownBody(
-                data: fixRichText(entry.description),
-                extensionSet: md.ExtensionSet(
-                  md.ExtensionSet.gitHubFlavored.blockSyntaxes,
-                  <md.InlineSyntax>[
-                    md.EmojiSyntax(),
-                    ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes
-                  ],
-                ),
-                selectable: false,
-                shrinkWrap: true,
-                styleSheet:
-                    MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-                  p: const TextStyle(
-                    inherit: true,
-                    fontSize: 15,
-                    height: 1.5,
+            if (_loadingDescription && entry.description.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(20),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
+                child: MarkdownBody(
+                  data: fixRichText(entry.description),
+                  extensionSet: md.ExtensionSet(
+                    md.ExtensionSet.gitHubFlavored.blockSyntaxes,
+                    <md.InlineSyntax>[
+                      md.EmojiSyntax(),
+                      ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes
+                    ],
                   ),
-                  pPadding: const EdgeInsets.all(5),
-                  blockSpacing: 10,
-                  code: const TextStyle(
-                    inherit: true,
-                    fontSize: 15,
-                    height: 1.5,
+                  selectable: false,
+                  shrinkWrap: true,
+                  styleSheet:
+                      MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
+                    p: const TextStyle(
+                      inherit: true,
+                      fontSize: 15,
+                      height: 1.5,
+                    ),
+                    pPadding: const EdgeInsets.all(5),
+                    blockSpacing: 10,
+                    code: const TextStyle(
+                      inherit: true,
+                      fontSize: 15,
+                      height: 1.5,
+                    ),
                   ),
                 ),
               ),
-            ),
             if (entry.tags.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
