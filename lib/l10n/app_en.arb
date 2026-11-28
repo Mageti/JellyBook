@@ -106,6 +106,8 @@
   "@searchBook": {},
   "noResults": "No results found",
   "@noResults": {},
+  "syncFailed": "Some libraries could not be synced",
+  "@syncFailed": {},
   "selectCategories": "Select Categories",
   "@selectCategories": {},
   "noHttp": "URL does not contain http:// or https://",

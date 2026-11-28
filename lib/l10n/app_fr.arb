@@ -104,6 +104,8 @@
   "@deleteConfirm": {},
   "noResults": "Aucun résultat trouvé",
   "@noResults": {},
+  "syncFailed": "Certaines bibliothèques n'ont pas pu être synchronisées",
+  "@syncFailed": {},
   "downloadRequired": "Téléchargement obligatoire",
   "@downloadRequired": {},
   "noHttp": "L'URL doit débuter par http:// ou https://",

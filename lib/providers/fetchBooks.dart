@@ -3,6 +3,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tentacle/tentacle.dart';
 import 'package:built_collection/built_collection.dart';
+import 'package:dio/dio.dart';
 
 // database imports
 import 'package:jellybook/models/entry.dart';
@@ -25,7 +26,13 @@ const int syncPageSize = 200;
 // description is loaded lazily when an entry is opened, and cover tags
 // stay enabled so existing artwork keeps working.
 // Throws on failure so the caller can isolate per-library errors.
-Future<int> getComics(String comicsId) async {
+// [onProgress] reports the persisted position after each page; [cancelToken]
+// aborts the sync, keeping the persisted offset for a later resume.
+Future<int> getComics(
+  String comicsId, {
+  void Function(int done, int? total)? onProgress,
+  CancelToken? cancelToken,
+}) async {
   logger.d('getting comics');
   final prefs = await SharedPreferences.getInstance();
   final token = prefs.getString('accessToken');
@@ -65,8 +72,12 @@ Future<int> getComics(String comicsId) async {
       BuiltList<ItemSortBy>([ItemSortBy.isFolder, ItemSortBy.sortName]);
   final sortOrder = BuiltList<SortOrder>([SortOrder.ascending]);
 
-  int startIndex = 0;
+  int startIndex = prefs.getInt('syncOffset_$comicsId') ?? 0;
   int synced = 0;
+  int? total;
+  // Count the total once per run (not per page, and again after a resume so
+  // the progress bar always has a denominator).
+  bool countTotal = true;
   while (true) {
     // No try/catch here on purpose: a failure throws so the caller can
     // isolate it to this library instead of silently syncing zero items.
@@ -75,13 +86,14 @@ Future<int> getComics(String comicsId) async {
       headers: headers,
       startIndex: startIndex,
       limit: syncPageSize,
-      enableTotalRecordCount: startIndex == 0,
+      enableTotalRecordCount: countTotal,
       fields: fieldsList,
       imageTypeLimit: 1,
       parentId: comicsId,
       recursive: true,
       sortBy: sortBy,
       sortOrder: sortOrder,
+      cancelToken: cancelToken,
     );
     final BuiltList<BaseItemDto> page = response.data?.items ?? BuiltList();
     if (page.isEmpty) {
@@ -145,11 +157,19 @@ Future<int> getComics(String comicsId) async {
     });
     synced += batch.length;
     startIndex += page.length;
+    total ??= response.data?.totalRecordCount;
+    countTotal = false;
+    // Persist the offset before reporting: a crash or cancel resumes here.
+    await prefs.setInt('syncOffset_$comicsId', startIndex);
+    onProgress?.call(startIndex, total);
     logger.d("synced $synced items");
     if (page.length < syncPageSize) {
       break;
     }
   }
+
+  // The library is fully synced: drop the resume offset.
+  await prefs.remove('syncOffset_$comicsId');
 
   // update folders
   await updateFolders();

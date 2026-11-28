@@ -3,6 +3,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tentacle/tentacle.dart';
 import 'package:jellybook/providers/fetchBooks.dart';
+import 'package:jellybook/providers/syncProgress.dart';
 import 'package:jellybook/providers/folderProvider.dart';
 import 'package:jellybook/models/entry.dart';
 import 'package:jellybook/models/folder.dart';
@@ -99,19 +100,58 @@ Future<(List<Entry>, List<Folder>)> getServerCategories({
     });
     // A failing library must never block the others: sync each view in
     // isolation and report the failures instead of throwing.
-    final failures = <String>[];
-    for (int i = 0; i < comicsIds.length; i++) {
-      try {
-        final synced = await getComics(comicsIds[i]);
-        logger.d("synced $synced items from ${categories[i]}");
-      } catch (e, s) {
-        failures.add(categories[i]);
-        logger.e("failed to sync ${categories[i]}: $e");
-        bool useSentry = prefs.getBool('useSentry') ?? false;
-        if (useSentry) await Sentry.captureException(e, stackTrace: s);
+    if (force) {
+      // A manual refresh restarts every library from the first page
+      // instead of resuming a previous offset.
+      for (final id in comicsIds) {
+        await prefs.remove('syncOffset_$id');
       }
     }
-    await prefs.setBool('syncComplete', failures.isEmpty);
+    final syncToken = startSync();
+    final failures = <String>[];
+    bool cancelled = false;
+    try {
+      for (int i = 0; i < comicsIds.length; i++) {
+        if (syncToken.isCancelled) {
+          cancelled = true;
+          break;
+        }
+        syncProgress.value = SyncProgress(library: categories[i], done: 0);
+        try {
+          final synced = await getComics(
+            comicsIds[i],
+            cancelToken: syncToken,
+            onProgress: (done, total) {
+              syncProgress.value = SyncProgress(
+                library: categories[i],
+                done: done,
+                total: total,
+              );
+            },
+          );
+          logger.d("synced $synced items from ${categories[i]}");
+        } catch (e, s) {
+          if (syncToken.isCancelled) {
+            cancelled = true;
+            break;
+          }
+          failures.add(categories[i]);
+          logger.e("failed to sync ${categories[i]}: $e");
+          bool useSentry = prefs.getBool('useSentry') ?? false;
+          if (useSentry) await Sentry.captureException(e, stackTrace: s);
+        }
+      }
+    } finally {
+      endSync();
+    }
+    await prefs.setBool('syncComplete', failures.isEmpty && !cancelled);
+    syncProgress.value = SyncProgress(
+      library: '',
+      done: 0,
+      complete: true,
+      failures: failures,
+      cancelled: cancelled,
+    );
     comics = await typeNotBook.sortByTitle().findAll();
     comics.sort((a, b) => a.title.compareTo(b.title));
 

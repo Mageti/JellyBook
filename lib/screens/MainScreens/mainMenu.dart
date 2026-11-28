@@ -11,6 +11,7 @@ import 'package:jellybook/screens/offlineBookReader.dart';
 import 'package:isar/isar.dart';
 import 'package:isar_flutter_libs/isar_flutter_libs.dart';
 import 'package:jellybook/models/entry.dart';
+import 'package:jellybook/providers/syncProgress.dart';
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:fancy_shimmer_image/fancy_shimmer_image.dart';
 import 'package:jellybook/l10n/app_localizations.dart';
@@ -77,10 +78,71 @@ class _MainMenuState extends State<MainMenu> {
 
   bool force = false;
   SharedPreferences? prefs;
+  bool _syncSnackVisible = false;
 
   // Created once, not on every build: building a new future in build()
   // would restart a full library sync on each setState.
   late Future<(List<Entry>, List<Folder>)> _categoriesFuture;
+
+  // Manual refresh, also used as the retry action after a partial sync.
+  void _refresh() {
+    _pagingController.refresh();
+    setState(
+      () {
+        force = true;
+        _categoriesFuture = getServerCategories(force: true);
+      },
+    );
+  }
+
+  // Shows the running sync as a persistent snackbar (its content updates
+  // itself from [syncProgress]) and reports libraries that failed to sync.
+  void _onSyncProgressChanged() {
+    if (!mounted) {
+      return;
+    }
+    final progress = syncProgress.value;
+    if (progress == null) {
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    if (!progress.complete) {
+      if (_syncSnackVisible) {
+        return;
+      }
+      _syncSnackVisible = true;
+      messenger.showSnackBar(
+        SnackBar(
+          duration: const Duration(days: 1),
+          content: const _SyncSnackContent(),
+          action: SnackBarAction(
+            label: AppLocalizations.of(context)?.cancel ?? 'Cancel',
+            onPressed: cancelSync,
+          ),
+        ),
+      );
+
+      return;
+    }
+    if (_syncSnackVisible) {
+      _syncSnackVisible = false;
+      messenger.hideCurrentSnackBar();
+    }
+    if (progress.failures.isNotEmpty) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            AppLocalizations.of(context)?.syncFailed ??
+                'Some libraries could not be synced',
+          ),
+          action: SnackBarAction(
+            label: AppLocalizations.of(context)?.refresh ?? 'Refresh',
+            onPressed: _refresh,
+          ),
+        ),
+      );
+    }
+  }
 
   Future<List<Entry>> _fetchPage(int pageKey) async {
     logger.i('pageKey: $pageKey');
@@ -106,11 +168,13 @@ class _MainMenuState extends State<MainMenu> {
   void initState() {
     super.initState();
     _categoriesFuture = getServerCategories();
+    syncProgress.addListener(_onSyncProgressChanged);
     getSharedPrefs().then((value) => setUseSentry());
   }
 
   @override
   void dispose() {
+    syncProgress.removeListener(_onSyncProgressChanged);
     _pagingController.dispose();
     super.dispose();
   }
@@ -165,15 +229,7 @@ class _MainMenuState extends State<MainMenu> {
           // icon: const Icon(Icons.home),
           icon: const Icon(Icons.refresh_rounded),
           tooltip: AppLocalizations.of(context)?.refresh ?? 'Refresh',
-          onPressed: () {
-            _pagingController.refresh();
-            setState(
-              () {
-                force = true;
-                _categoriesFuture = getServerCategories(force: true);
-              },
-            );
-          },
+          onPressed: _refresh,
         ),
         title: Container(
           width: double.infinity,
@@ -424,6 +480,38 @@ class _MainMenuState extends State<MainMenu> {
           }
         },
       ),
+    );
+  }
+}
+
+// Content of the sync progress snackbar: updates itself from [syncProgress].
+class _SyncSnackContent extends StatelessWidget {
+  const _SyncSnackContent();
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<SyncProgress?>(
+      valueListenable: syncProgress,
+      builder: (context, progress, _) {
+        final done = progress?.done ?? 0;
+        final total = progress?.total;
+        final library = progress?.library ?? '';
+
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              total == null ? '$library • $done' : '$library • $done / $total',
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 8),
+            LinearProgressIndicator(
+              value: total == null || total == 0 ? null : done / total,
+            ),
+          ],
+        );
+      },
     );
   }
 }
